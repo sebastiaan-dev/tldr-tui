@@ -3,10 +3,10 @@
 A Rust terminal UI for generating and persisting daily GitHub repository TLDR reports.
 
 Reports are generated from merged GitHub pull requests via the `gh` CLI and
-stored locally as JSON under your platform data directory, for example
-`~/.local/share/tldr-tui` on Linux-like systems. PR files, native TUI diff
-views, PR discussion, and linked issue context are fetched lazily and cached per
-PR.
+stored locally in a DuckDB database under your platform data directory, for
+example `~/.local/share/tldr-tui/tldr-tui.duckdb` on Linux-like systems. PR
+files, native TUI diff views, PR discussion, linked issue context, and LLM
+reports are fetched lazily and cached per PR.
 
 ## Requirements
 
@@ -21,8 +21,10 @@ cargo run
 
 ## Configuration
 
-On first run the app writes `config.json` under the platform data directory,
-for example `~/.local/share/tldr-tui/config.json` on Linux-like systems.
+On first run the app writes its config into the local DuckDB database under the
+platform data directory, for example `~/.local/share/tldr-tui/tldr-tui.duckdb`
+on Linux-like systems. If an older `config.json` exists, it is imported into the
+DuckDB-backed config on first run.
 
 The file filter is global and configurable:
 

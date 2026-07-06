@@ -15,6 +15,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use duckdb::{params, Connection, OptionalExt};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -1018,6 +1019,7 @@ impl App {
 
 struct Store {
     root: PathBuf,
+    db_path: PathBuf,
 }
 
 impl Store {
@@ -1026,113 +1028,186 @@ impl Store {
             .or_else(dirs::home_dir)
             .ok_or_else(|| anyhow!("could not find a data directory"))?
             .join("tldr-tui");
-        fs::create_dir_all(root.join("reports"))
-            .with_context(|| format!("creating {}", root.display()))?;
-        Ok(Self { root })
+        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let store = Self {
+            db_path: root.join("tldr-tui.duckdb"),
+            root,
+        };
+        store.init_db()?;
+        Ok(store)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        Connection::open(&self.db_path)
+            .with_context(|| format!("opening DuckDB database {}", self.db_path.display()))
+    }
+
+    fn init_db(&self) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS app_config (
+                key VARCHAR PRIMARY KEY,
+                value_json VARCHAR NOT NULL,
+                updated_at VARCHAR NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daily_reports (
+                repo VARCHAR NOT NULL,
+                report_date VARCHAR NOT NULL,
+                report_json VARCHAR NOT NULL,
+                generated_at VARCHAR NOT NULL,
+                updated_at VARCHAR NOT NULL,
+                PRIMARY KEY (repo, report_date)
+            );
+            CREATE TABLE IF NOT EXISTS pr_extras (
+                repo VARCHAR NOT NULL,
+                number UBIGINT NOT NULL,
+                extras_json VARCHAR NOT NULL,
+                updated_at VARCHAR NOT NULL,
+                PRIMARY KEY (repo, number)
+            );
+            ",
+        )
+        .context("initializing DuckDB schema")
     }
 
     fn config_path(&self) -> PathBuf {
         self.root.join("config.json")
     }
 
-    fn report_path(&self, repo: &str, date: NaiveDate) -> PathBuf {
-        self.root
-            .join("reports")
-            .join(repo.replace('/', "__"))
-            .join(format!("{date}.json"))
-    }
-
-    fn pr_extras_path(&self, repo: &str, number: u64) -> PathBuf {
-        self.root
-            .join("extras")
-            .join(repo.replace('/', "__"))
-            .join(format!("{number}.json"))
-    }
-
     fn load_config(&self) -> Result<Config> {
-        let path = self.config_path();
-        if !path.exists() {
-            let config = Config::default();
-            self.save_config(&config)?;
+        let conn = self.connect()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_config WHERE key = 'config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("loading config from DuckDB")?;
+
+        if let Some(json) = json {
+            let mut config: Config =
+                serde_json::from_str(&json).context("parsing DuckDB config")?;
+            if config.repositories.is_empty() {
+                config.repositories.push(DEFAULT_REPO.to_string());
+            }
             return Ok(config);
         }
-        let contents =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let mut config: Config = serde_json::from_str(&contents)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        if config.repositories.is_empty() {
-            config.repositories.push(DEFAULT_REPO.to_string());
-        }
+
+        let config = self.load_legacy_or_default_config()?;
+        self.save_config(&config)?;
         Ok(config)
     }
 
+    fn load_legacy_or_default_config(&self) -> Result<Config> {
+        let path = self.config_path();
+        if path.exists() {
+            let contents =
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let mut config: Config = serde_json::from_str(&contents)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            if config.repositories.is_empty() {
+                config.repositories.push(DEFAULT_REPO.to_string());
+            }
+            Ok(config)
+        } else {
+            Ok(Config::default())
+        }
+    }
+
     fn save_config(&self, config: &Config) -> Result<()> {
+        let conn = self.connect()?;
         let json = serde_json::to_string_pretty(config)?;
-        fs::write(self.config_path(), json).context("writing config")
+        conn.execute("DELETE FROM app_config WHERE key = 'config'", [])
+            .context("clearing DuckDB config")?;
+        conn.execute(
+            "INSERT INTO app_config (key, value_json, updated_at) VALUES ('config', ?, ?)",
+            params![json, Local::now().to_rfc3339()],
+        )
+        .context("writing config to DuckDB")?;
+        Ok(())
     }
 
     fn load_report(&self, repo: &str, date: NaiveDate) -> Result<Option<Report>> {
-        let path = self.report_path(repo, date);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let contents =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let report = serde_json::from_str(&contents)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Some(report))
+        let conn = self.connect()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT report_json FROM daily_reports WHERE repo = ? AND report_date = ?",
+                params![repo, date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("loading report from DuckDB")?;
+        json.map(|json| serde_json::from_str(&json).context("parsing DuckDB report"))
+            .transpose()
     }
 
     fn list_report_dates(&self, repo: &str) -> Result<Vec<NaiveDate>> {
-        let dir = self.root.join("reports").join(repo.replace('/', "__"));
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut dates = Vec::new();
-        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                if let Ok(date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") {
-                    dates.push(date);
-                }
-            }
-        }
-        dates.sort_unstable();
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT report_date FROM daily_reports WHERE repo = ? ORDER BY report_date")
+            .context("preparing report date query")?;
+        let dates = stmt
+            .query_map(params![repo], |row| row.get::<_, String>(0))
+            .context("querying report dates")?
+            .filter_map(|date| date.ok())
+            .filter_map(|date| NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok())
+            .collect::<Vec<_>>();
         Ok(dates)
     }
 
     fn save_report(&self, report: &Report) -> Result<()> {
-        let path = self.report_path(&report.repo, report.date);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let conn = self.connect()?;
         let json = serde_json::to_string_pretty(report)?;
-        fs::write(path, json).context("writing report")
+        let date = report.date.to_string();
+        conn.execute(
+            "DELETE FROM daily_reports WHERE repo = ? AND report_date = ?",
+            params![report.repo, date],
+        )
+        .context("clearing old DuckDB report")?;
+        conn.execute(
+            "INSERT INTO daily_reports (repo, report_date, report_json, generated_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            params![
+                report.repo,
+                report.date.to_string(),
+                json,
+                report.generated_at,
+                Local::now().to_rfc3339()
+            ],
+        )
+        .context("writing report to DuckDB")?;
+        Ok(())
     }
 
     fn load_pr_extras(&self, repo: &str, number: u64) -> Result<Option<PrExtras>> {
-        let path = self.pr_extras_path(repo, number);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let contents =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let extras = serde_json::from_str(&contents)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Some(extras))
+        let conn = self.connect()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT extras_json FROM pr_extras WHERE repo = ? AND number = ?",
+                params![repo, number],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("loading PR extras from DuckDB")?;
+        json.map(|json| serde_json::from_str(&json).context("parsing DuckDB PR extras"))
+            .transpose()
     }
 
     fn save_pr_extras(&self, repo: &str, number: u64, extras: &PrExtras) -> Result<()> {
-        let path = self.pr_extras_path(repo, number);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let conn = self.connect()?;
         let json = serde_json::to_string_pretty(extras)?;
-        fs::write(path, json).context("writing PR extras")
+        conn.execute(
+            "DELETE FROM pr_extras WHERE repo = ? AND number = ?",
+            params![repo, number],
+        )
+        .context("clearing old DuckDB PR extras")?;
+        conn.execute(
+            "INSERT INTO pr_extras (repo, number, extras_json, updated_at) VALUES (?, ?, ?, ?)",
+            params![repo, number, json, Local::now().to_rfc3339()],
+        )
+        .context("writing PR extras to DuckDB")?;
+        Ok(())
     }
 }
 
