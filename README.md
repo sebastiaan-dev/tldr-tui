@@ -51,7 +51,9 @@ extras have been fetched.
 
 ## Controls
 
-- `g` generate and persist the report for the selected repository/date
+- `g` generate and persist the report for the selected repository/date, then
+  incrementally hydrate each PR with files, diff, discussion, and linked issue
+  context
 - `Shift-L` generate a per-PR LLM impact report using the configured provider
 - `Tab` / `Shift-Tab` switch PR detail panel: summary, files, diff,
   discussion, issue, LLM

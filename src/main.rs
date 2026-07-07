@@ -1853,6 +1853,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Resu
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
+                if app.mode == InputMode::Normal && key.code == KeyCode::Char('g') {
+                    generate_report_with_ui(terminal, app)?;
+                    continue;
+                }
                 if app.mode == InputMode::Normal && key.code == KeyCode::Char('L') {
                     generate_llm_report_with_ui(terminal, app)?;
                     continue;
@@ -1866,6 +1870,127 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Resu
             last_tick = Instant::now();
         }
     }
+}
+
+fn generate_report_with_ui(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+) -> Result<()> {
+    let repo = app.selected_repo().to_string();
+    let date = app.date;
+    app.loading = true;
+    app.status = format!("Generating base report for {repo} on {date}…");
+    terminal.draw(|frame| ui(frame, app))?;
+
+    let result: Result<()> = (|| {
+        let report = generate_report(&repo, date)?;
+        app.store.save_report(&report)?;
+        let total = report.pull_requests.len();
+        app.report = Some(report);
+        app.hydrate_cached_extras_for_report();
+        app.selected_pr = 0;
+        app.selected_file = 0;
+        app.selected_comment = 0;
+        app.detail_scroll = 0;
+        app.ensure_pr_selection();
+
+        if total == 0 {
+            app.status = format!("Generated empty report for {repo} on {date}.");
+            terminal.draw(|frame| ui(frame, app))?;
+            return Ok(());
+        }
+
+        let prs = app
+            .report
+            .as_ref()
+            .map(|report| report.pull_requests.clone())
+            .unwrap_or_default();
+        let mut failures = Vec::new();
+
+        for (idx, pr) in prs.iter().enumerate() {
+            app.selected_pr = idx;
+            app.selected_file = 0;
+            app.selected_comment = 0;
+            app.pr_state.select(Some(idx));
+            app.status = format!(
+                "Hydrating PR {}/{}: #{} loading cached extras…",
+                idx + 1,
+                total,
+                pr.number
+            );
+            terminal.draw(|frame| ui(frame, app))?;
+
+            let key = format!("{repo}#{}", pr.number);
+            let mut extras = app
+                .extras
+                .remove(&key)
+                .or_else(|| app.store.load_pr_extras(&repo, pr.number).ok().flatten())
+                .unwrap_or_default();
+
+            app.status = format!(
+                "Hydrating PR {}/{}: #{} fetching files/diff…",
+                idx + 1,
+                total,
+                pr.number
+            );
+            terminal.draw(|frame| ui(frame, app))?;
+            if let Err(err) = ensure_diff_loaded(&mut extras, &repo, pr.number) {
+                failures.push(format!("#{} files/diff: {err:#}", pr.number));
+            }
+
+            app.status = format!(
+                "Hydrating PR {}/{}: #{} fetching discussion…",
+                idx + 1,
+                total,
+                pr.number
+            );
+            terminal.draw(|frame| ui(frame, app))?;
+            if extras.discussion.is_none() {
+                match fetch_pr_discussion(&repo, pr.number) {
+                    Ok(discussion) => extras.discussion = Some(discussion),
+                    Err(err) => failures.push(format!("#{} discussion: {err:#}", pr.number)),
+                }
+            }
+
+            app.status = format!(
+                "Hydrating PR {}/{}: #{} fetching linked issue…",
+                idx + 1,
+                total,
+                pr.number
+            );
+            terminal.draw(|frame| ui(frame, app))?;
+            if extras.linked_issue.is_none() {
+                let issue = find_linked_issue(&repo, pr.number, &pr.title, &pr.body)
+                    .and_then(|linked| fetch_issue_details(&linked.repo, linked.number).ok());
+                extras.linked_issue = Some(issue);
+            }
+
+            app.store.save_pr_extras(&repo, pr.number, &extras)?;
+            app.extras.insert(key, extras);
+        }
+
+        if failures.is_empty() {
+            app.status = format!(
+                "Generated report and hydrated {} PR(s) for {repo} on {date}.",
+                total
+            );
+        } else {
+            app.status = format!(
+                "Generated report and hydrated {} PR(s) with {} warning(s): {}",
+                total,
+                failures.len(),
+                failures.into_iter().take(3).collect::<Vec<_>>().join("; ")
+            );
+        }
+        Ok(())
+    })();
+
+    app.loading = false;
+    if let Err(err) = result {
+        app.status = format!("Failed to generate report: {err:#}");
+    }
+    terminal.draw(|frame| ui(frame, app))?;
+    Ok(())
 }
 
 fn generate_llm_report_with_ui(
